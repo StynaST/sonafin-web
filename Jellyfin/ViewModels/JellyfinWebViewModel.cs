@@ -80,6 +80,8 @@ public sealed class JellyfinWebViewModel : ObservableRecipient, IDisposable, IRe
         _logger = logger;
         _stringLocalizer = stringLocalizer;
         _logger.LogInformation("JellyfinWebViewModel Initialising.");
+        Application.Current.EnteredBackground += OnEnteredBackground;
+        Application.Current.LeavingBackground += OnLeavingBackground;
         _navigationHandler = _gamepadManager.ObserveBackEvent(WebView_BackRequested, 0);
 
         Central.Settings.JellyfinServerAccessToken = null;
@@ -223,7 +225,11 @@ public sealed class JellyfinWebViewModel : ObservableRecipient, IDisposable, IRe
             WebView.CoreWebView2Initialized -= WView_CoreWebView2Initialized;
             WebView.NavigationCompleted -= JellyfinWebView_NavigationCompleted;
             WebView.WebMessageReceived -= OnWebMessageReceived;
-            WebView.CoreWebView2.ContainsFullScreenElementChanged -= JellyfinWebView_ContainsFullScreenElementChanged;
+            if (WebView.CoreWebView2 != null)
+            {
+                WebView.CoreWebView2.ContainsFullScreenElementChanged -= JellyfinWebView_ContainsFullScreenElementChanged;
+            }
+
             WebView.Close();
             WebView = null;
         }
@@ -493,10 +499,83 @@ public sealed class JellyfinWebViewModel : ObservableRecipient, IDisposable, IRe
         });
     }
 
+    // Xbox caps a backgrounded app at 128 MB, so let WebView2 trim while music plays on in the background.
+    // The web UI alone is past the background cap, so while music plays it's closed and the
+    // native player runs the queue; coming back reloads it and hands the queue back.
+    private void OnEnteredBackground(object sender, Windows.ApplicationModel.EnteredBackgroundEventArgs e)
+    {
+        if (!_nativePlayerBridge.IsPlayingMusic || WebView == null)
+        {
+            SetWebMemoryTarget(CoreWebView2MemoryUsageTargetLevel.Low);
+            return;
+        }
+
+        _logger.LogInformation("Music playing, closing the web UI for the background");
+        _nativePlayerBridge.WebDetached = true;
+        var deferral = e.GetDeferral();
+        _ = _dispatcher.RunAsync(CoreDispatcherPriority.High, () =>
+        {
+            try
+            {
+                UninitializeWebView();
+                GC.Collect();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Closing the web UI failed");
+            }
+            finally
+            {
+                deferral.Complete();
+            }
+        });
+    }
+
+    private async void OnLeavingBackground(object sender, Windows.ApplicationModel.LeavingBackgroundEventArgs e)
+    {
+        if (!_nativePlayerBridge.WebDetached)
+        {
+            SetWebMemoryTarget(CoreWebView2MemoryUsageTargetLevel.Normal);
+            return;
+        }
+
+        _logger.LogInformation("Back in the foreground, reloading the web UI");
+        _nativePlayerBridge.WebDetached = false;
+        _nativePlayerBridge.ResumePending = true;
+        await _dispatcher.RunAsync(CoreDispatcherPriority.Normal, async () =>
+        {
+            try
+            {
+                await InitialiseWebView().ConfigureAwait(true);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Reloading the web UI failed");
+            }
+        });
+    }
+
+    private void SetWebMemoryTarget(CoreWebView2MemoryUsageTargetLevel level)
+    {
+        try
+        {
+            if (WebView?.CoreWebView2 != null)
+            {
+                WebView.CoreWebView2.MemoryUsageTargetLevel = level;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not set WebView2 memory target");
+        }
+    }
+
     /// <inheritdoc />
     public void Dispose()
     {
         _navigationHandler?.Dispose();
+        Application.Current.EnteredBackground -= OnEnteredBackground;
+        Application.Current.LeavingBackground -= OnLeavingBackground;
         _nativePlayerBridge.SurfaceChanged -= OnNativeSurfaceChanged;
         _nativePlayerBridge.MessageToWeb -= OnNativeMessageToWeb;
         _nativePlayerBridge.Reset();

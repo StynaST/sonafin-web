@@ -4,8 +4,10 @@ using System.Linq;
 using System.Threading.Tasks;
 using Jellyfin.Core.Contract;
 using Windows.Foundation;
+using Windows.Media;
 using Windows.Media.Core;
 using Windows.Media.Playback;
+using Windows.Storage.Streams;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
 
@@ -70,7 +72,22 @@ public sealed class NativeMediaPlayerEngine : INativeVideoPlayer
         }
 
         _item = new MediaPlaybackItem(_source);
+        if (request.AudioOnly)
+        {
+            ApplyMusicProperties(_item, request);
+        }
+
         _player = new MediaPlayer { AutoPlay = true };
+        if (request.AudioOnly)
+        {
+            // Guide overlay / headset buttons: let the web queue handle next and previous.
+            var commands = _player.CommandManager;
+            commands.NextBehavior.EnablingRule = MediaCommandEnablingRule.Always;
+            commands.PreviousBehavior.EnablingRule = MediaCommandEnablingRule.Always;
+            commands.NextReceived += OnNextReceived;
+            commands.PreviousReceived += OnPreviousReceived;
+        }
+
         _player.MediaOpened += OnMediaOpened;
         _player.MediaEnded += OnMediaEnded;
         _player.MediaFailed += OnMediaFailed;
@@ -103,6 +120,8 @@ public sealed class NativeMediaPlayerEngine : INativeVideoPlayer
             return;
         }
 
+        _player.CommandManager.NextReceived -= OnNextReceived;
+        _player.CommandManager.PreviousReceived -= OnPreviousReceived;
         _player.MediaOpened -= OnMediaOpened;
         _player.MediaEnded -= OnMediaEnded;
         _player.MediaFailed -= OnMediaFailed;
@@ -254,6 +273,33 @@ public sealed class NativeMediaPlayerEngine : INativeVideoPlayer
             default:
                 break;
         }
+    }
+
+    private static void ApplyMusicProperties(MediaPlaybackItem item, NativePlayRequest request)
+    {
+        var props = item.GetDisplayProperties();
+        props.Type = MediaPlaybackType.Music;
+        props.MusicProperties.Title = request.Title ?? string.Empty;
+        props.MusicProperties.Artist = request.Artist ?? string.Empty;
+        props.MusicProperties.AlbumTitle = request.Album ?? string.Empty;
+        if (request.ImageUrl != null)
+        {
+            props.Thumbnail = RandomAccessStreamReference.CreateFromUri(request.ImageUrl);
+        }
+
+        item.ApplyDisplayProperties(props);
+    }
+
+    private void OnNextReceived(MediaPlaybackCommandManager sender, MediaPlaybackCommandManagerNextReceivedEventArgs args)
+    {
+        args.Handled = true;
+        _ = _element.Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () => Raise("next"));
+    }
+
+    private void OnPreviousReceived(MediaPlaybackCommandManager sender, MediaPlaybackCommandManagerPreviousReceivedEventArgs args)
+    {
+        args.Handled = true;
+        _ = _element.Dispatcher.RunAsync(Windows.UI.Core.CoreDispatcherPriority.Normal, () => Raise("previous"));
     }
 
     private void Raise(string name, string message = null)

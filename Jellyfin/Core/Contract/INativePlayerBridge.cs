@@ -30,4 +30,20 @@ public interface INativePlayerBridge
     /// Stops playback and releases the player.
     /// </summary>
     void Reset();
+
+    /// <summary>
+    /// Gets a value indicating whether music is playing through the native player.
+    /// </summary>
+    bool IsPlayingMusic { get; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the web UI is closed (app in the background).
+    /// While set, the bridge plays its own copy of the queue.
+    /// </summary>
+    bool WebDetached { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the reloaded web UI should take over the native queue.
+    /// </summary>
+    bool ResumePending { get; set; }
 }

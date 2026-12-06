@@ -1,3 +1,15 @@
+# Sonafin (Jellyfin for Xbox with background music)
+
+Fork of [jellyfin/jellyfin-xbox](https://github.com/jellyfin/jellyfin-xbox) (GPL-2.0). Unofficial, not affiliated with the Jellyfin project.
+
+Changes from upstream:
+
+- Music always plays through the native Windows `MediaPlayer` (with system media controls), and the app declares `backgroundMediaPlayback`, so music keeps playing while you're in a game or another app.
+- While music plays in the background the WebView is closed (Xbox caps background apps at 128 MB) and the native player runs the rest of the queue; coming back reloads the web UI and hands the queue back.
+- Own package identity, name and artwork; `hevcPlayback` dropped.
+
+---
+
 <h1 align="center">Jellyfin for Xbox</h1>
 <h3 align="center">Part of the <a href="https://jellyfin.org">Jellyfin Project</a></h3>
 

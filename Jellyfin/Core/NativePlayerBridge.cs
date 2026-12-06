@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Threading.Tasks;
 using Jellyfin.Core.Contract;
@@ -20,6 +21,14 @@ public sealed class NativePlayerBridge : INativePlayerBridge
     private readonly ILogger<NativePlayerBridge> _logger;
     private INativeVideoPlayer _player;
     private PlayerMode _playerMode;
+    private bool _audioOnly;
+
+    // Music queue mirrored from the web UI, played natively while the web UI is closed in the background.
+    private readonly List<NativePlayRequest> _upNext = new List<NativePlayRequest>();
+    private readonly List<NativePlayRequest> _history = new List<NativePlayRequest>();
+    private NativePlayRequest _current;
+    private double _positionMs;
+    private bool _paused;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="NativePlayerBridge"/> class.
@@ -39,6 +48,15 @@ public sealed class NativePlayerBridge : INativePlayerBridge
 
     /// <inheritdoc />
     public event EventHandler<string> MessageToWeb;
+
+    /// <inheritdoc />
+    public bool IsPlayingMusic => _player != null && _audioOnly && _current != null && !_paused;
+
+    /// <inheritdoc />
+    public bool WebDetached { get; set; }
+
+    /// <inheritdoc />
+    public bool ResumePending { get; set; }
 
     /// <inheritdoc />
     public void HandleMessage(string type, JsonObject args)
@@ -70,6 +88,9 @@ public sealed class NativePlayerBridge : INativePlayerBridge
             case "player.play":
                 await PlayAsync(args).ConfigureAwait(true);
                 break;
+            case "player.attached":
+                SendResumeState();
+                break;
             case "player.pause":
                 _player?.Pause();
                 break;
@@ -100,7 +121,10 @@ public sealed class NativePlayerBridge : INativePlayerBridge
 
     private async Task PlayAsync(JsonObject args)
     {
-        var mode = Central.Settings.PlayerMode;
+        // Music always uses the Windows MediaPlayer: Xbox only keeps a backgrounded app running
+        // (backgroundMediaPlayback) while it plays through system media, which web audio isn't.
+        var audioOnly = args.GetNamedBoolean("audioOnly", false);
+        var mode = audioOnly ? PlayerMode.Native : Central.Settings.PlayerMode;
         if (mode == PlayerMode.Web)
         {
             Send("error", null, "Native player is disabled");
@@ -113,7 +137,18 @@ public sealed class NativePlayerBridge : INativePlayerBridge
             StartPosition = TimeSpan.FromMilliseconds(args.GetNamedNumber("startPositionMs", 0)),
             AudioStreamIndex = (int)args.GetNamedNumber("audioStreamIndex", -1),
             SubtitleStreamIndex = (int)args.GetNamedNumber("subtitleStreamIndex", -1),
+            AudioOnly = audioOnly,
+            ItemId = args.GetNamedString("itemId", string.Empty),
+            ServerId = args.GetNamedString("serverId", string.Empty),
+            Title = args.GetNamedString("title", string.Empty),
+            Artist = args.GetNamedString("artist", string.Empty),
+            Album = args.GetNamedString("album", string.Empty),
         };
+        var imageUrl = args.GetNamedString("imageUrl", string.Empty);
+        if (Uri.TryCreate(imageUrl, UriKind.Absolute, out var image))
+        {
+            request.ImageUrl = image;
+        }
 
         foreach (var value in args.GetNamedArray("audioStreams", new JsonArray()))
         {
@@ -131,14 +166,45 @@ public sealed class NativePlayerBridge : INativePlayerBridge
             });
         }
 
-        if (_player == null || _playerMode != mode)
+        _current = audioOnly ? request : null;
+        _positionMs = request.StartPosition.TotalMilliseconds;
+        _paused = false;
+        _history.Clear();
+        _upNext.Clear();
+        foreach (var value in args.GetNamedArray("upNext", new JsonArray()))
         {
-            _logger.LogInformation("Creating native player for mode {Mode}", mode);
+            var next = value.GetObject();
+            if (!Uri.TryCreate(next.GetNamedString("url", string.Empty), UriKind.Absolute, out var nextUrl))
+            {
+                continue;
+            }
+
+            Uri.TryCreate(next.GetNamedString("imageUrl", string.Empty), UriKind.Absolute, out var nextImage);
+            _upNext.Add(new NativePlayRequest
+            {
+                Url = nextUrl,
+                AudioOnly = true,
+                ItemId = next.GetNamedString("itemId", string.Empty),
+                ServerId = request.ServerId,
+                Title = next.GetNamedString("title", string.Empty),
+                Artist = next.GetNamedString("artist", string.Empty),
+                Album = next.GetNamedString("album", string.Empty),
+                ImageUrl = nextImage,
+            });
+        }
+
+        if (_player == null || _playerMode != mode || _audioOnly != audioOnly)
+        {
+            _logger.LogInformation("Creating native player for mode {Mode} (audio only: {AudioOnly})", mode, audioOnly);
             DestroyPlayer();
             _playerMode = mode;
+            _audioOnly = audioOnly;
             _player = _factory.Create(mode);
             _player.EventRaised += OnPlayerEvent;
-            SurfaceChanged?.Invoke(this, _player.Surface);
+            if (!audioOnly)
+            {
+                SurfaceChanged?.Invoke(this, _player.Surface);
+            }
         }
 
         _logger.LogInformation("Starting native playback ({Mode}) of {Url} at {Start}", mode, request.Url, request.StartPosition);
@@ -154,6 +220,9 @@ public sealed class NativePlayerBridge : INativePlayerBridge
         }
 
         _player = null;
+        _current = null;
+        _upNext.Clear();
+        _history.Clear();
         _logger.LogInformation("Destroying native player");
         player.EventRaised -= OnPlayerEvent;
         player.Stop();
@@ -163,12 +232,113 @@ public sealed class NativePlayerBridge : INativePlayerBridge
 
     private void OnPlayerEvent(object sender, NativePlayerEventArgs e)
     {
+        _positionMs = e.PositionMs;
+        if (e.Name == "pause")
+        {
+            _paused = true;
+        }
+        else if (e.Name == "unpause" || e.Name == "opened")
+        {
+            _paused = false;
+        }
+
+        if (WebDetached && _audioOnly && (e.Name == "ended" || e.Name == "next" || e.Name == "previous"))
+        {
+            var name = e.Name;
+            _ = _frame.Dispatcher.RunAsync(CoreDispatcherPriority.Normal, async () =>
+            {
+                try
+                {
+                    await StepAsync(name == "previous" ? -1 : 1).ConfigureAwait(true);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Background queue step failed");
+                }
+            });
+            return;
+        }
+
         if (e.Name != "timeupdate")
         {
             _logger.LogInformation("Native player event {Name} at {Position}ms: {Message}", e.Name, e.PositionMs, e.Message);
         }
 
         Send(e.Name, e, e.Message);
+    }
+
+    private async Task StepAsync(int direction)
+    {
+        if (_player == null)
+        {
+            return;
+        }
+
+        if (direction < 0)
+        {
+            // Like most players: restart the song unless it only just began.
+            if (_history.Count == 0 || _positionMs > 5000)
+            {
+                _player.Seek(TimeSpan.Zero);
+                return;
+            }
+
+            _upNext.Insert(0, _current);
+            _current = _history[_history.Count - 1];
+            _history.RemoveAt(_history.Count - 1);
+        }
+        else
+        {
+            if (_upNext.Count == 0)
+            {
+                _logger.LogInformation("Background queue finished");
+                return;
+            }
+
+            _history.Add(_current);
+            _current = _upNext[0];
+            _upNext.RemoveAt(0);
+        }
+
+        _current.StartPosition = TimeSpan.Zero;
+        _positionMs = 0;
+        _paused = false;
+        _logger.LogInformation("Background queue: playing {ItemId}", _current.ItemId);
+        await _player.PlayAsync(_current).ConfigureAwait(true);
+    }
+
+    private void SendResumeState()
+    {
+        if (!ResumePending)
+        {
+            return;
+        }
+
+        ResumePending = false;
+        if (_player == null || !_audioOnly || string.IsNullOrEmpty(_current?.ItemId))
+        {
+            return;
+        }
+
+        var ids = new JsonArray { JsonValue.CreateStringValue(_current.ItemId) };
+        foreach (var next in _upNext)
+        {
+            ids.Add(JsonValue.CreateStringValue(next.ItemId));
+        }
+
+        var root = new JsonObject
+        {
+            ["type"] = JsonValue.CreateStringValue("host.resumeMusic"),
+            ["args"] = new JsonObject
+            {
+                ["itemIds"] = ids,
+                ["serverId"] = JsonValue.CreateStringValue(_current.ServerId ?? string.Empty),
+                ["positionMs"] = JsonValue.CreateNumberValue(_positionMs),
+                ["paused"] = JsonValue.CreateBooleanValue(_paused),
+            },
+        };
+        _logger.LogInformation("Handing {Count} queued songs back to the web UI", ids.Count);
+        MessageToWeb?.Invoke(this, root.Stringify());
     }
 
     private void Send(string name, NativePlayerEventArgs e, string message)

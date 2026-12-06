@@ -152,7 +152,10 @@
         getPlugins: function () {
             console.debug('getPlugins');
             postMessage('loaded');
-            return UWP_NATIVE_PLAYER_ENABLED ? ["UwpXboxHdmiSetupPlugin", "UwpNativeVideoPlayer"] : ["UwpXboxHdmiSetupPlugin"];
+            // Music always goes native so Xbox keeps playing it in the background.
+            return UWP_NATIVE_PLAYER_ENABLED
+                ? ["UwpXboxHdmiSetupPlugin", "UwpNativeVideoPlayer", "UwpNativeAudioPlayer"]
+                : ["UwpXboxHdmiSetupPlugin", "UwpNativeAudioPlayer"];
         },
 
         selectServer: function () {
@@ -626,6 +629,169 @@ class UwpNativeVideoPlayer {
 }
 
 window["UwpNativeVideoPlayer"] = async () => UwpNativeVideoPlayer;
+
+/**
+ * Music through the native Windows MediaPlayer. Web audio isn't system media to Xbox, so a backgrounded app
+ * playing it gets suspended; through MediaPlayer (with backgroundMediaPlayback) it keeps playing in other apps
+ * and games, and shows in the Guide's media controls.
+ */
+class UwpNativeAudioPlayer extends UwpNativeVideoPlayer {
+    constructor(pluginOptions) {
+        super(pluginOptions);
+        this.name = 'Windows Media Player (UWP Audio)';
+        this.id = 'uwpmediaplayeraudioplayer';
+        this.mediaType = 'Audio';
+        // Picks up the queue the native player kept going while this page was closed in the background.
+        this._post('attached');
+    }
+
+    _resume(state, attempt) {
+        const playbackManager = this.PluginOptions.playbackManager;
+        const connections = this.PluginOptions.ServerConnections;
+        const ready = playbackManager && connections && connections.getApiClient(state.serverId);
+        if (!ready) {
+            if (attempt < 10) setTimeout(() => this._resume(state, attempt + 1), 1000);
+            return;
+        }
+        console.log('[' + this.name + '] resuming ' + state.itemIds.length + ' songs at ' + state.positionMs + 'ms');
+        Promise.resolve(playbackManager.play({
+            ids: state.itemIds,
+            serverId: state.serverId,
+            startPositionTicks: Math.floor(state.positionMs * 10000)
+        })).then(() => {
+            if (state.paused) setTimeout(() => playbackManager.pause(this), 1500);
+        }).catch(err => {
+            console.error('Resume failed', err);
+            if (attempt < 10) setTimeout(() => this._resume(state, attempt + 1), 2000);
+        });
+    }
+
+    canPlayMediaType(mediaType) { return (mediaType || '').toLowerCase() === 'audio'; }
+
+    getSupportedFeatures() { return []; }
+
+    getDeviceProfile() {
+        return Promise.resolve({
+            Name: this.name,
+            MaxStreamingBitrate: 120000000,
+            MaxStaticBitrate: 120000000,
+            MusicStreamingTranscodingBitrate: 320000,
+            DirectPlayProfiles: [
+                { Type: 'Audio', Container: 'mp3', AudioCodec: 'mp3' },
+                { Type: 'Audio', Container: 'aac,m4a,m4b,mp4', AudioCodec: 'aac,alac' },
+                { Type: 'Audio', Container: 'flac', AudioCodec: 'flac' },
+                { Type: 'Audio', Container: 'wav', AudioCodec: 'pcm_s16le,pcm_s24le' },
+                { Type: 'Audio', Container: 'wma,asf', AudioCodec: 'wmav2,wmapro' }
+            ],
+            TranscodingProfiles: [
+                { Container: 'mp3', Type: 'Audio', AudioCodec: 'mp3', Context: 'Streaming', Protocol: 'http', MaxAudioChannels: '2' },
+                { Container: 'mp3', Type: 'Audio', AudioCodec: 'mp3', Context: 'Static', Protocol: 'http', MaxAudioChannels: '2' }
+            ],
+            ContainerProfiles: [],
+            CodecProfiles: [],
+            SubtitleProfiles: []
+        });
+    }
+
+    _handleHostMessage(message) {
+        if (typeof message === 'string') {
+            try { message = JSON.parse(message); } catch { return; }
+        }
+        if (message && message.type === 'host.resumeMusic' && message.args) {
+            setTimeout(() => this._resume(message.args, 0), 1500);
+            return;
+        }
+        // Next/previous from the Guide overlay or a headset go to the web queue.
+        if (message && message.type === 'player.event' && this._src && message.args) {
+            const playbackManager = this.PluginOptions.playbackManager;
+            if (message.args.name === 'next') {
+                if (playbackManager) playbackManager.nextTrack(this);
+                return;
+            }
+            if (message.args.name === 'previous') {
+                if (playbackManager) playbackManager.previousTrack(this);
+                return;
+            }
+        }
+        super._handleHostMessage(message);
+    }
+
+    play(options) {
+        const item = options.item || {};
+        console.log('[' + this.name + '] play item=' + item.Id + ' url=' + options.url);
+        this._lastPlayOptions = options;
+        this._src = options.url;
+        this._positionMs = 0;
+        this._durationMs = 0;
+        this._paused = false;
+        this._openOsd = false;
+
+        const apiClient = item.ServerId && this.PluginOptions.ServerConnections.getApiClient(item.ServerId);
+        let imageUrl = '';
+        const imageId = item.AlbumPrimaryImageTag ? item.AlbumId : item.Id;
+        const imageTag = item.AlbumPrimaryImageTag || (item.ImageTags && item.ImageTags.Primary);
+        if (apiClient && imageId && imageTag) {
+            imageUrl = apiClient.getUrl('Items/' + imageId + '/Images/Primary', { tag: imageTag, maxWidth: 512 });
+        }
+        const artist = (item.Artists && item.Artists.length ? item.Artists.join(', ') : item.AlbumArtist) || '';
+        const upNext = this._upNext(options, item, apiClient);
+
+        return new Promise((resolve, reject) => {
+            this._playResolve = resolve;
+            this._playReject = reject;
+            this._post('play', {
+                url: options.url,
+                startPositionMs: (options.playerStartPositionTicks || 0) / 10000,
+                audioStreamIndex: -1,
+                subtitleStreamIndex: -1,
+                audioStreams: [],
+                subtitles: [],
+                audioOnly: true,
+                title: item.Name || '',
+                artist: artist,
+                album: item.Album || '',
+                imageUrl: imageUrl,
+                itemId: item.Id || '',
+                serverId: item.ServerId || '',
+                upNext: upNext
+            });
+        });
+    }
+
+    _imageUrl(item, apiClient) {
+        const id = item.AlbumPrimaryImageTag ? item.AlbumId : item.Id;
+        const tag = item.AlbumPrimaryImageTag || (item.ImageTags && item.ImageTags.Primary);
+        return apiClient && id && tag ? apiClient.getUrl('Items/' + id + '/Images/Primary', { tag: tag, maxWidth: 512 }) : '';
+    }
+
+    // Rest of the queue with stream urls, so the host can keep playing while this page is closed.
+    // Urls reuse the current one with the item swapped, dropping the per-session bits.
+    _upNext(options, item, apiClient) {
+        try {
+            const playbackManager = this.PluginOptions.playbackManager;
+            const list = playbackManager && playbackManager._playQueueManager && playbackManager._playQueueManager.getPlaylist();
+            const index = list ? list.findIndex(i => i.Id === item.Id) : -1;
+            if (!list || index < 0 || !item.Id || options.url.indexOf(item.Id) < 0) return [];
+            return list.slice(index + 1, index + 201).filter(next => next.MediaType === 'Audio').map(next => {
+                const url = new URL(options.url.split(item.Id).join(next.Id));
+                ['PlaySessionId', 'StartTimeTicks', 'MediaSourceId'].forEach(k => url.searchParams.delete(k));
+                return {
+                    itemId: next.Id,
+                    url: url.toString(),
+                    title: next.Name || '',
+                    artist: (next.Artists && next.Artists.length ? next.Artists.join(', ') : next.AlbumArtist) || '',
+                    album: next.Album || '',
+                    imageUrl: this._imageUrl(next, apiClient)
+                };
+            });
+        } catch (err) {
+            console.error('Could not read the play queue', err);
+            return [];
+        }
+    }
+}
+
+window["UwpNativeAudioPlayer"] = async () => UwpNativeAudioPlayer;
 
 if (!window.consoleXboxOverride)
 {
